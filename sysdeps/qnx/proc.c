@@ -815,7 +815,6 @@ struct qnx_r_debug64 {
 };
 
 #define RT_CONSISTENT 0
-#define RT_ADD 1
 
 static int
 qnx_read_target_string(struct process *proc, uint64_t addr, char *buf, size_t size)
@@ -837,44 +836,198 @@ qnx_read_target_string(struct process *proc, uint64_t addr, char *buf, size_t si
 	return 0;
 }
 
-static void
-qnx_crawl_linkmap(struct process *proc, const struct qnx_r_debug64 *dbg)
+static int
+qnx_read_linkmap_entry(struct process *proc, arch_addr_t addr,
+		       struct qnx_link_map64 *lm,
+		       char *name, size_t name_size,
+		       char *path, size_t path_size)
+{
+	if (umovebytes(proc, addr, lm, sizeof(*lm)) != sizeof(*lm))
+		return -1;
+
+	name[0] = '\0';
+	path[0] = '\0';
+	if (lm->l_name != 0)
+		qnx_read_target_string(proc, lm->l_name, name, name_size);
+	if (lm->l_path != 0)
+		qnx_read_target_string(proc, lm->l_path, path, path_size);
+	return 0;
+}
+
+static int
+qnx_library_matches_linkmap(const struct library *lib, arch_addr_t key,
+			    uint64_t l_addr, const char *lib_path)
+{
+	return lib->key == key
+		&& lib->base == (arch_addr_t)(uintptr_t) l_addr
+		&& lib->pathname != NULL
+		&& strcmp(lib->pathname, lib_path) == 0;
+}
+
+struct qnx_lib_bp_collect {
+	struct library *lib;
+	struct breakpoint **bps;
+	size_t count;
+	size_t alloc;
+	int failed;
+};
+
+static enum callback_status
+qnx_collect_lib_bp_cb(struct process *proc, struct breakpoint *bp, void *data)
+{
+	struct qnx_lib_bp_collect *collect = data;
+
+	(void) proc;
+	if (bp->libsym == NULL || bp->libsym->lib != collect->lib)
+		return CBS_CONT;
+	if (collect->count == collect->alloc) {
+		size_t nalloc = collect->alloc ? collect->alloc * 2 : 8;
+		struct breakpoint **nb
+			= realloc(collect->bps, nalloc * sizeof(*nb));
+		if (nb == NULL) {
+			collect->failed = 1;
+			return CBS_STOP;
+		}
+		collect->bps = nb;
+		collect->alloc = nalloc;
+	}
+	collect->bps[collect->count++] = bp;
+	return CBS_CONT;
+}
+
+static int
+qnx_remove_library(struct process *leader, struct library *lib)
+{
+	struct qnx_lib_bp_collect collect;
+	size_t i;
+
+	memset(&collect, 0, sizeof(collect));
+	collect.lib = lib;
+	proc_each_breakpoint(leader, NULL, qnx_collect_lib_bp_cb, &collect);
+	if (collect.failed) {
+		free(collect.bps);
+		debug(DEBUG_PROCESS,
+		      "qnx_remove_library: couldn't collect breakpoints for %s",
+		      lib->pathname != NULL ? lib->pathname : "?");
+		return -1;
+	}
+
+	for (i = 0; i < collect.count; ++i) {
+		struct breakpoint *bp = collect.bps[i];
+		/* The core may share one breakpoint between aliased symbol
+		 * names, incrementing its enabled count for each one.  Drop
+		 * all references before destroying the owning library. */
+		while (bp->enabled > 1)
+			breakpoint_turn_off(bp, leader);
+		if (bp->enabled == 1) {
+			if (delete_breakpoint(leader, bp) < 0)
+				debug(DEBUG_PROCESS,
+				      "qnx_remove_library: couldn't delete breakpoint");
+		} else if (bp->enabled == 0) {
+			proc_remove_breakpoint(leader, bp);
+			breakpoint_destroy(bp);
+			free(bp);
+		}
+	}
+	free(collect.bps);
+
+	proc_remove_library(leader, lib);
+	debug(DEBUG_PROCESS, "qnx_remove_library: removed library %s",
+	      lib->pathname != NULL ? lib->pathname : "?");
+	library_destroy(lib);
+	free(lib);
+	return 0;
+}
+
+static int
+qnx_linkmap_contains_library(struct process *proc,
+			     const struct qnx_r_debug64 *dbg,
+			     const struct library *lib)
 {
 	arch_addr_t addr;
 
 	if (dbg == NULL || dbg->r_map == 0)
-		return;
+		return 0;
 
 	addr = (arch_addr_t)(uintptr_t) dbg->r_map;
 	while (addr != NULL) {
 		struct qnx_link_map64 lm;
 		char name[PATH_MAX];
 		char path[PATH_MAX];
+		arch_addr_t key = addr;
 		const char *lib_path;
-		arch_addr_t key;
-		struct library *lib;
 
-		if (umovebytes(proc, addr, &lm, sizeof(lm)) != sizeof(lm))
-			return;
-		key = addr;
+		if (qnx_read_linkmap_entry(proc, addr, &lm, name,
+					   sizeof(name), path,
+					   sizeof(path)) < 0)
+			return 1; /* Be conservative on an incomplete scan. */
 		addr = (arch_addr_t)(uintptr_t) lm.l_next;
 
-		name[0] = '\0';
-		path[0] = '\0';
-		if (lm.l_name != 0)
-			qnx_read_target_string(proc, lm.l_name, name, sizeof(name));
-		if (lm.l_path != 0)
-			qnx_read_target_string(proc, lm.l_path, path, sizeof(path));
+		if (key != lib->key)
+			continue;
+		if (name[0] == '\0')
+			return 0;
+		lib_path = path[0] != '\0' ? path : name;
+		return qnx_library_matches_linkmap(lib, key, lm.l_addr,
+						   lib_path);
+	}
+	return 0;
+}
+
+static void
+qnx_crawl_linkmap(struct process *proc, const struct qnx_r_debug64 *dbg)
+{
+	struct library *lib;
+	arch_addr_t addr;
+
+	if (dbg == NULL || dbg->r_map == 0)
+		return;
+
+	/* Add newly mapped libraries and refresh entries whose link_map
+	 * slot has been reused for a different object. */
+	addr = (arch_addr_t)(uintptr_t) dbg->r_map;
+	while (addr != NULL) {
+		struct qnx_link_map64 lm;
+		char name[PATH_MAX];
+		char path[PATH_MAX];
+		const char *lib_path;
+		arch_addr_t key = addr;
+		struct library *existing;
+
+		if (qnx_read_linkmap_entry(proc, addr, &lm, name,
+					   sizeof(name), path,
+					   sizeof(path)) < 0)
+			break;
+		addr = (arch_addr_t)(uintptr_t) lm.l_next;
 
 		/* QNX reports a NULL l_name for the main executable, which
 		 * ltrace already loaded from /proc/<pid>/exefile. */
 		if (name[0] == '\0')
 			continue;
 
-		if (proc_each_library(proc, NULL, library_with_key_cb, &key))
-			continue;
-
 		lib_path = path[0] != '\0' ? path : name;
+		debug(DEBUG_PROCESS,
+		      "qnx_crawl_linkmap: key=%p l_addr=%#llx name='%s' path='%s'",
+		      (void *)(uintptr_t) key,
+		      (unsigned long long) lm.l_addr, name, path);
+
+		existing = proc_each_library(proc, NULL,
+					     library_with_key_cb, &key);
+		if (existing != NULL) {
+			if (qnx_library_matches_linkmap(existing, key,
+							lm.l_addr, lib_path)) {
+				debug(DEBUG_PROCESS,
+				      "qnx_crawl_linkmap: keeping library %s",
+				      lib_path);
+				continue;
+			}
+			debug(DEBUG_PROCESS,
+			      "qnx_crawl_linkmap: replacing changed library %s",
+			      lib_path);
+			if (qnx_remove_library(proc, existing) < 0)
+				continue;
+		}
+
 		lib = malloc(sizeof(*lib));
 		if (lib == NULL) {
 			fprintf(stderr, "Couldn't allocate library for %s: %s\n",
@@ -886,12 +1039,35 @@ qnx_crawl_linkmap(struct process *proc, const struct qnx_r_debug64 *dbg)
 			continue;
 		}
 		if (ltelf_read_library(lib, proc, lib_path, lm.l_addr) < 0) {
+			debug(DEBUG_PROCESS,
+			      "qnx_crawl_linkmap: ltelf_read_library(%s) failed",
+			      lib_path);
 			library_destroy(lib);
 			free(lib);
 			continue;
 		}
 		lib->key = key;
+		debug(DEBUG_PROCESS,
+		      "qnx_crawl_linkmap: added library %s base=%p key=%p",
+		      lib_path, lib->base, (void *)(uintptr_t) key);
 		proc_add_library(proc, lib);
+	}
+
+	/* Drop DSOs removed from the link map (dlclose).  Main executable
+	 * and other non-DSO entries are not part of the DSO namespace list. */
+	lib = proc->libraries;
+	while (lib != NULL) {
+		struct library *next = lib->next;
+		if (lib->type == LT_LIBTYPE_DSO
+		    && !qnx_linkmap_contains_library(proc, dbg, lib)) {
+			debug(DEBUG_PROCESS,
+			      "qnx_crawl_linkmap: removing unloaded library %s",
+			      lib->pathname != NULL ? lib->pathname : "?");
+			if (qnx_remove_library(proc, lib) < 0)
+				debug(DEBUG_PROCESS,
+				      "qnx_crawl_linkmap: failed to remove library");
+		}
+		lib = next;
 	}
 }
 
@@ -907,21 +1083,31 @@ qnx_load_debug_struct(struct process *proc, struct qnx_r_debug64 *ret)
 static void
 rdebug_bp_on_hit(struct breakpoint *bp, struct process *proc)
 {
+	struct process *leader = proc->leader != NULL ? proc->leader : proc;
 	struct qnx_r_debug64 rdbg;
 
 	(void) bp;
-	if (qnx_load_debug_struct(proc, &rdbg) < 0)
+	if (leader == NULL)
 		return;
-	if (rdbg.r_state == RT_CONSISTENT) {
-		switch (proc->os.debug_state) {
-		case RT_ADD:
-			qnx_crawl_linkmap(proc, &rdbg);
-			break;
-		default:
-			break;
-		}
+	if (qnx_load_debug_struct(leader, &rdbg) < 0) {
+		debug(DEBUG_PROCESS,
+		      "rdebug_bp_on_hit: couldn't load debug struct for pid=%d",
+		      leader->pid);
+		return;
 	}
-	proc->os.debug_state = rdbg.r_state;
+	debug(DEBUG_PROCESS,
+	      "rdebug_bp_on_hit: pid=%d state=%d rdevent=%d flags=%d",
+	      leader->pid, rdbg.r_state, rdbg.r_rdevent, rdbg.r_flags);
+
+	/* QNX ldqnx calls r_brk once per link-map change after setting
+	 * r_state back to RT_CONSISTENT (and clearing r_rdevent), unlike
+	 * glibc's RT_ADD/RT_CONSISTENT pair.  Reconcile the link map on
+	 * every consistent notification; this also handles dlclose/removal
+	 * and multi-threaded dlopen (where the hitting task may not be
+	 * the leader). */
+	if (rdbg.r_state == RT_CONSISTENT)
+		qnx_crawl_linkmap(leader, &rdbg);
+	leader->os.debug_state = rdbg.r_state;
 }
 
 int
@@ -936,8 +1122,19 @@ linkmap_init(struct process *proc, arch_addr_t dyn_addr)
 		debug(DEBUG_PROCESS, "Couldn't find DT_DEBUG");
 		return -1;
 	}
-	if (qnx_load_debug_struct(proc, &rdbg) < 0)
+	if (qnx_load_debug_struct(proc, &rdbg) < 0) {
+		debug(DEBUG_PROCESS, "linkmap_init: couldn't load debug struct");
 		return -1;
+	}
+	debug(DEBUG_PROCESS,
+	      "linkmap_init: pid=%d debug_addr=%p version=%d map=%#llx brk=%#llx "
+	      "state=%d rdevent=%d flags=%d ldbase=%#llx ldsomap=%#llx",
+	      proc->pid, (void *) proc->os.debug_addr, rdbg.r_version,
+	      (unsigned long long) rdbg.r_map, (unsigned long long) rdbg.r_brk,
+	      rdbg.r_state, rdbg.r_rdevent, rdbg.r_flags,
+	      (unsigned long long) rdbg.r_ldbase,
+	      (unsigned long long) rdbg.r_ldsomap);
+	proc->os.debug_state = rdbg.r_state;
 
 	qnx_crawl_linkmap(proc, &rdbg);
 
