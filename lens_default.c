@@ -21,7 +21,9 @@
  * 02110-1301 USA
  */
 
+#ifndef __QNX__
 #define _XOPEN_SOURCE /* For wcwidth from wchar.h.  */
+#endif
 
 #include <ctype.h>
 #include <stdlib.h>

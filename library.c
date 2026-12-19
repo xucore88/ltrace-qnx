@@ -525,6 +525,9 @@ library_clone(struct library *retp, struct library *lib)
 	library_set_pathname(retp, pathname, lib->own_pathname);
 
 	retp->key = lib->key;
+	retp->base = lib->base;
+	retp->entry = lib->entry;
+	retp->dyn_addr = lib->dyn_addr;
 	retp->should_activate_latent = lib->should_activate_latent;
 
 	/* Clone symbols.  */

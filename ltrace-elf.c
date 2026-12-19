@@ -51,6 +51,10 @@
 #include "debug.h"
 #include "options.h"
 
+#ifndef STN_UNDEF
+# define STN_UNDEF SHN_UNDEF
+#endif
+
 #ifndef ARCH_HAVE_LTELF_DATA
 int
 arch_elf_init(struct ltelf *lte, struct library *lib)
@@ -1156,6 +1160,8 @@ read_module(struct library *lib, struct process *proc,
 	 * into auxv, otherwise we scan phdrs.  */
 	if (main && lte.ehdr.e_type == ET_DYN) {
 		arch_addr_t entry;
+		GElf_Phdr phdr;
+		size_t i;
 		if (process_get_entry(proc, &entry, NULL) < 0) {
 			fprintf(stderr, "Couldn't find entry of PIE %s\n",
 				filename);
@@ -1167,7 +1173,18 @@ read_module(struct library *lib, struct process *proc,
 		 * arch_addr_t becomes integral type.  */
 		lte.entry_addr = (GElf_Addr)(uintptr_t)entry;
 		lte.bias = (GElf_Addr)(uintptr_t)entry - lte.ehdr.e_entry;
-
+		for (i = 0; gelf_getphdr(lte.elf, i, &phdr) != NULL; ++i) {
+			if (phdr.p_type == PT_LOAD) {
+				lte.base_addr = phdr.p_vaddr + lte.bias;
+				break;
+			}
+		}
+		if (lte.base_addr == 0) {
+			fprintf(stderr,
+				"Couldn't determine base address of %s\n",
+				filename);
+			goto fail;
+		}
 	} else {
 		GElf_Phdr phdr;
 		size_t i;

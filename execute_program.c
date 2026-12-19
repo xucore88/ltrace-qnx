@@ -32,10 +32,36 @@
 #include <pwd.h>
 #include <grp.h>
 
+#ifdef __QNX__
+#include <spawn.h>
+#endif
+
 #include "backend.h"
 #include "options.h"
 #include "debug.h"
 
+#ifdef __QNX__
+pid_t
+execute_program(const char * command, char **argv)
+{
+	struct inheritance inherit;
+	extern char **environ;
+	pid_t pid;
+
+	debug(1, "Executing `%s'...", command);
+
+	memset(&inherit, 0, sizeof(inherit));
+	inherit.flags = SPAWN_HOLD;
+	pid = spawnp(command, 0, NULL, &inherit, argv, environ);
+	if (pid == -1) {
+		perror("ltrace: spawnp");
+		exit(1);
+	}
+
+	debug(1, "PID=%d", pid);
+	return pid;
+}
+#else
 static void
 change_uid(const char * command)
 {
@@ -116,3 +142,4 @@ execute_program(const char * command, char **argv)
 	debug(1, "PID=%d", pid);
 	return pid;
 }
+#endif

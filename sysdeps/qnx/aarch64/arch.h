@@ -1,0 +1,18 @@
+/*
+ * QNX AArch64 architecture definitions for ltrace.
+ */
+#ifndef LTRACE_AARCH64_QNX_ARCH_H
+#define LTRACE_AARCH64_QNX_ARCH_H
+
+#define BREAKPOINT_LENGTH 4
+#define DECR_PC_AFTER_BREAK 0
+
+#define LT_ELFCLASS	ELFCLASS64
+#define LT_ELF_MACHINE	EM_AARCH64
+
+#define ARCH_HAVE_FETCH_ARG
+#define ARCH_ENDIAN_LITTLE
+#define ARCH_HAVE_SIZEOF
+#define ARCH_HAVE_ALIGNOF
+
+#endif /* LTRACE_AARCH64_QNX_ARCH_H */

@@ -74,10 +74,15 @@ begin_of_line(struct process *proc, int is_func, int indent)
 	if (!proc) {
 		return;
 	}
+	/* Non-leader tasks are threads of their process; show the process
+	 * ID rather than a per-task synthetic/thread ID in line prefixes. */
+	pid_t display_pid = proc->pid;
+	if (proc->leader != NULL && proc->leader != proc)
+		display_pid = proc->leader->pid;
 	if ((options.output != stderr) && (opt_p || options.follow)) {
-		current_column += fprintf(options.output, "%u ", proc->pid);
+		current_column += fprintf(options.output, "%u ", display_pid);
 	} else if (options.follow) {
-		current_column += fprintf(options.output, "[pid %u] ", proc->pid);
+		current_column += fprintf(options.output, "[pid %u] ", display_pid);
 	}
 	if (opt_r) {
 		struct timeval tv;
@@ -798,7 +803,8 @@ output_right(enum tof type, struct process *proc, struct library_symbol *libsym,
 			 * closest to the current ip.  */
 			lib_name = "unmapped_area";
 			distance = (size_t) -1;
-			lib = proc->libraries;
+			lib = (proc->leader != NULL
+			       ? proc->leader : proc)->libraries;
 			while (lib != NULL) {
 				/* N.B.: Assumes sizeof(size_t) ==
 				 * sizeof(arch_addr_t).

@@ -35,9 +35,11 @@ AC_CANONICAL_HOST
 case "${host_os}" in
     linux-gnu*) HOST_OS="linux-gnu" ;;
     linux-uclibc*) HOST_OS="linux-gnu" ;;
+    nto-qnx*|nto*|qnx*) HOST_OS="qnx" ;;
     *)		AC_MSG_ERROR([unkown host-os ${host_os}]) ;;
 esac
 AC_SUBST(HOST_OS)
+AM_CONDITIONAL([HOST_QNX], [test x"$HOST_OS" = xqnx])
 
 case "${host_cpu}" in
     arm*|sa110)		HOST_CPU="arm" ;;
@@ -91,12 +93,14 @@ saved_LDFLAGS="${LDFLAGS}"
 CPPFLAGS="${CPPFLAGS} ${AM_CPPFLAGS}"
 LDFLAGS="${LDFLAGS} ${AM_LDFLAGS}"
 # libelf
-AC_CHECK_HEADERS([elf.h gelf.h],,
-	[AC_MSG_ERROR([*** libelf.h or gelf.h not found on your system])]
+AC_CHECK_HEADERS([gelf.h],,
+	[AC_MSG_ERROR([*** gelf.h not found on your system])]
 )
 AC_CHECK_LIB([elf], [elf_begin], [libelf_LIBS="-lelf"],
 	[AC_MSG_ERROR([*** libelf not found on your system])]
 )
+AC_SEARCH_LIBS([regcomp], [regex], [],
+	[AC_MSG_ERROR([*** POSIX regex functions not found on your system])])
 CPPFLAGS="${saved_CPPFLAGS}"
 LDFLAGS="${saved_LDFLAGS}"
 AC_SUBST(libelf_LIBS)
@@ -192,12 +196,22 @@ saved_CPPFLAGS="${CPPFLAGS}"
 CPPFLAGS="${CPPFLAGS} ${AM_CPPFLAGS}"
 AC_CHECK_HEADERS([libunwind.h], [have_libunwind_h=yes])
 AC_CHECK_HEADERS([libunwind-ptrace.h], [have_libunwind_ptrace_h=yes])
+AC_CHECK_HEADERS([libunwind-nto.h], [have_libunwind_nto_h=yes])
 CPPFLAGS="${saved_CPPFLAGS}"
 
 AC_MSG_CHECKING([whether to use libunwind support])
 case "${enable_libunwind}" in
 (yes|maybe)
-  if test x$have_libunwind_h = xyes -o x$have_libunwind_ptrace_h = xyes; then
+  if test x"$HOST_OS" = xqnx; then
+    if test x$have_libunwind_h = xyes -a x$have_libunwind_nto_h = xyes; then
+      enable_libunwind=yes
+    elif test $enable_libunwind = maybe; then
+      enable_libunwind=no
+    else
+      AC_MSG_RESULT([$enable_libunwind])
+      AC_MSG_ERROR([libunwind.h and libunwind-nto.h cannot be found])
+    fi
+  elif test x$have_libunwind_h = xyes -o x$have_libunwind_ptrace_h = xyes; then
     enable_libunwind=yes
   elif test $enable_libunwind = maybe; then
     enable_libunwind=no
@@ -230,10 +244,17 @@ if test x"$enable_libunwind" = xyes; then
 	       [AC_MSG_ERROR([Couldn't find or use libunwind-${UNWIND_ARCH}.])],
 	       [$libunwind_LIBS])
 
-  AC_CHECK_LIB([unwind-ptrace], [_UPT_create],
-	       [libunwind_LIBS="-lunwind-ptrace $libunwind_LIBS"],
-	       [AC_MSG_ERROR([Couldn't find or use libunwind-ptrace.])],
-	       [$libunwind_LIBS])
+  if test x"$HOST_OS" = xqnx; then
+    AC_CHECK_LIB([unwind-nto], [unw_nto_find_proc_info],
+		 [libunwind_LIBS="-lunwind-nto $libunwind_LIBS"],
+		 [AC_MSG_ERROR([Couldn't find or use libunwind-nto.])],
+		 [$libunwind_LIBS])
+  else
+    AC_CHECK_LIB([unwind-ptrace], [_UPT_create],
+		 [libunwind_LIBS="-lunwind-ptrace $libunwind_LIBS"],
+		 [AC_MSG_ERROR([Couldn't find or use libunwind-ptrace.])],
+		 [$libunwind_LIBS])
+  fi
 
   AC_SUBST(libunwind_LIBS)
   AC_DEFINE([HAVE_LIBUNWIND], [1], [we have libunwind])
@@ -415,6 +436,8 @@ AC_CONFIG_FILES([
 	sysdeps/linux-gnu/sparc/Makefile
 	sysdeps/linux-gnu/x86/Makefile
 	sysdeps/linux-gnu/xtensa/Makefile
+	sysdeps/qnx/Makefile
+	sysdeps/qnx/aarch64/Makefile
 	testsuite/Makefile
 	testsuite/ltrace.main/Makefile
 	testsuite/ltrace.minor/Makefile

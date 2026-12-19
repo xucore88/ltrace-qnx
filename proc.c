@@ -187,8 +187,11 @@ process_bare_init(struct process *proc, const char *filename,
 static void
 process_bare_destroy(struct process *proc, int was_exec)
 {
-	dict_destroy(proc->breakpoints, NULL, NULL, NULL);
-	free(proc->breakpoints);
+	if (proc->breakpoints != NULL) {
+		dict_destroy(proc->breakpoints, NULL, NULL, NULL);
+		free(proc->breakpoints);
+		proc->breakpoints = NULL;
+	}
 	if (!was_exec) {
 		free(proc->filename);
 		unlist_process(proc);
@@ -373,9 +376,27 @@ process_clone(struct process *retp, struct process *proc, pid_t pid)
 	retp->e_machine = proc->e_machine;
 	retp->e_class = proc->e_class;
 
-	/* For non-leader processes, that's all we need to do.  */
-	if (retp->leader != retp)
+	/* For non-leader tasks (threads), initialize the per-task OS and
+	 * architecture data as well.  The leader owns the shared address-space
+	 * descriptors, libraries and breakpoint dictionary.  */
+	if (retp->leader != retp) {
+		if (os_process_clone(retp, proc) < 0) {
+			process_bare_destroy(retp, 0);
+			fprintf(stderr,
+				"Failed to clone task %d to %d: %s\n",
+				proc->pid, pid, strerror(errno));
+			return -1;
+		}
+		if (arch_process_clone(retp, proc) < 0) {
+			os_process_destroy(retp);
+			process_bare_destroy(retp, 0);
+			fprintf(stderr,
+				"Failed to clone task %d to %d: %s\n",
+				proc->pid, pid, strerror(errno));
+			return -1;
+		}
 		return 0;
+	}
 
 	/* Clone symbols first so that we can clone and relink
 	 * breakpoints.  */

@@ -165,6 +165,14 @@ int
 filter_matches_symbol(struct filter *filt,
 		      const char *sym_name, struct library *lib)
 {
+#ifdef __QNX__
+	/* The QNX backend needs fork/vfork breakpoints to remove parent
+	 * software breakpoints before the kernel clones the child address
+	 * space; without this the child inherits patched text that cannot be
+	 * repaired through /proc/<pid>/as. */
+	if (strcmp(sym_name, "fork") == 0 || strcmp(sym_name, "vfork") == 0)
+		return 1;
+#endif
 	for (; filt != NULL; filt = filt->next) {
 		int matches = 0;
 		struct filter_rule *it;
